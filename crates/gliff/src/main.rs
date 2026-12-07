@@ -62,9 +62,10 @@ struct Cli {
     /// to open a tab for each.
     #[arg(long)]
     connect: Vec<String>,
-    /// Remote gliff-server path.
-    #[arg(long, default_value = "gliff-server")]
-    server_bin: String,
+    /// Remote gliff-server path [default: gliff-server]. Given, it beats
+    /// the config's defaults, even when it names the built-in one.
+    #[arg(long)]
+    server_bin: Option<String>,
     /// Create a private headless output on the remote, sized and scaled to
     /// this window, instead of mirroring the remote's focused screen.
     #[arg(long, conflicts_with = "output")]
@@ -298,8 +299,7 @@ fn cli_settings(cli: &Cli) -> Settings {
             Some("cpu") => Some(Video::Cpu),
             _ => None,
         },
-        server_bin: (cli.server_bin != settings::DEFAULT_SERVER_BIN)
-            .then(|| cli.server_bin.clone()),
+        server_bin: cli.server_bin.clone(),
         ..Settings::default()
     }
 }
@@ -1231,11 +1231,8 @@ fn apply_settings(ui: &Rc<App>) {
     let config = Config::load(&ui.config_path);
     let sessions: Vec<Rc<Session>> = ui.sessions.borrow().clone();
     for s in sessions {
-        if !matches!(s.endpoint, Endpoint::Ssh(_)) {
-            continue;
-        }
-        let new = resolved_for(&ui.cli, &config, &s.name);
         let old = s.opts.borrow().clone();
+        let new = wanted_opts(&s.endpoint, &old, resolved_for(&ui.cli, &config, &s.name));
         if new == old {
             continue;
         }
@@ -1261,6 +1258,19 @@ fn apply_settings(ui: &Rc<App>) {
             let name = s.name.clone();
             reconnect_machine(ui, &name);
         }
+    }
+}
+
+/// The options a session should run with once the settings are saved. A
+/// TCP tab takes only the clipboard: its server was started by hand, so the
+/// options that set how it is started do not apply to it.
+fn wanted_opts(endpoint: &Endpoint, old: &Resolved, saved: Resolved) -> Resolved {
+    match endpoint {
+        Endpoint::Ssh(_) => saved,
+        Endpoint::Tcp(_) => Resolved {
+            clipboard: saved.clipboard,
+            ..old.clone()
+        },
     }
 }
 
@@ -3124,7 +3134,9 @@ mod tests {
 
 #[cfg(test)]
 mod reconnect_tests {
-    use super::{reconnect_endpoint, Endpoint};
+    use super::{cli_settings, reconnect_endpoint, settings, wanted_opts, Cli, Endpoint};
+    use super::{Resolved, Screen};
+    use clap::Parser;
     use gliff_transport::SshTarget;
 
     fn ssh(host: &str) -> Endpoint {
@@ -3145,6 +3157,39 @@ mod reconnect_tests {
         assert!(matches!(got, Endpoint::Ssh(t) if t.host == "new@host"));
         let got = reconnect_endpoint(None, || ssh("new@host"));
         assert!(matches!(got, Endpoint::Ssh(_)));
+    }
+
+    #[test]
+    fn a_tcp_tab_takes_only_the_clipboard_from_the_settings() {
+        let old = settings::Settings::default().resolve();
+        let saved = Resolved {
+            clipboard: false,
+            screen: Screen::Own,
+            server_bin: "other".into(),
+            ..old.clone()
+        };
+        let tcp = Endpoint::Tcp("127.0.0.1:9070".into());
+        let got = wanted_opts(&tcp, &old, saved.clone());
+        assert_eq!(
+            got,
+            Resolved {
+                clipboard: false,
+                ..old.clone()
+            }
+        );
+        let ssh = ssh("host");
+        assert_eq!(wanted_opts(&ssh, &old, saved.clone()), saved);
+    }
+
+    #[test]
+    fn an_explicit_server_bin_beats_the_config_defaults_even_when_built_in() {
+        let given = Cli::parse_from(["gliff", "--server-bin", settings::DEFAULT_SERVER_BIN]);
+        assert_eq!(
+            cli_settings(&given).server_bin.as_deref(),
+            Some(settings::DEFAULT_SERVER_BIN)
+        );
+        let omitted = Cli::parse_from(["gliff"]);
+        assert_eq!(cli_settings(&omitted).server_bin, None);
     }
 }
 
